@@ -28,8 +28,9 @@ não ficar reenviando.
 1. **Integração Notion:** crie uma em <https://www.notion.so/profile/integrations>,
    copie o token e compartilhe a database com ela (`...` > Connections).
 2. **Database:** precisa de um título, de uma propriedade de texto
-   `Description` e de um `select` `Category` com as opções. Os nomes podem
-   ser trocados pelas variáveis de ambiente.
+   `Description` e de um `select` `Category` com as opções. Se as suas
+   propriedades tiverem outros nomes, ajuste
+   [`NOTION_DESCRIPTION_PROPERTY` e `NOTION_CATEGORY_PROPERTY`](#variáveis-de-ambiente).
 3. **Deploy:**
    ```bash
    vercel link
@@ -49,6 +50,48 @@ não ficar reenviando.
    vercel --prod
    ```
    Até essa variável existir, os eventos são aceitos sem checar a assinatura.
+
+## Variáveis de ambiente
+
+| Variável | Obrigatória | Padrão | Para que serve |
+| --- | --- | --- | --- |
+| `NOTION_TOKEN` | sim | | Secret da integração do Notion. |
+| `ANTHROPIC_API_KEY` | sim | | Chave da API da Anthropic. |
+| `NOTION_DESCRIPTION_PROPERTY` | não | `Description` | Nome da propriedade de texto que descreve a página. Mudar essa propriedade dispara a classificação (junto com o título). |
+| `NOTION_CATEGORY_PROPERTY` | não | `Category` | Nome da propriedade `select` onde a categoria é escrita e de onde as opções são lidas. |
+| `NOTION_FALLBACK_CATEGORY` | não | `Não encontrado` | Categoria gravada quando o modelo não encontra encaixe. |
+| `NOTION_DATABASE_ID` | não | | Se definido, só processa páginas dessa database. |
+| `NOTION_WEBHOOK_SECRET` | não | | `verification_token` do Notion. Sem ele, a assinatura não é checada. |
+| `WEBHOOK_PAUSED` | não | | `true` descarta os eventos (ver [Pausar](#pausar)). |
+| `DRY_RUN` | não | | `true` liga o [modo dry-run](#dry-run-só-contar-tokens). |
+| `MONGODB_URI` | não | | Liga o registro de uso por evento. Sem ela, nada é salvo. |
+| `MONGODB_DB` | não | `categorize` | Database do MongoDB. |
+| `MONGODB_COLLECTION` | não | `usage` | Collection do MongoDB. |
+
+Os nomes das propriedades precisam bater exatamente com os do Notion
+(maiúsculas e acentos contam). Na Vercel, mudar uma variável só vale depois de
+um redeploy (`vercel --prod`).
+
+## Dry-run: só contar tokens
+
+Com `DRY_RUN=true`, o webhook **não chama o Haiku para classificar e não
+escreve no `select`**. Ele faz só a chamada gratuita `count_tokens` e salva a
+estimativa de uso no MongoDB. Serve para medir quanto custaria classificar as
+páginas antes de ligar de verdade.
+
+- Tokens de entrada são exatos (vêm do `count_tokens`).
+- Tokens de saída são estimados, já que a classificação não roda.
+- Os registros só são salvos se `MONGODB_URI` estiver definida. Sem ela, o
+  dry-run não deixa nenhum rastro além dos logs.
+- Cada registro usa o ID do evento do Notion como `_id`, então reenvios
+  sobrescrevem em vez de duplicar, e fica marcado como dry-run.
+
+```bash
+vercel env add DRY_RUN production   # valor: true
+vercel --prod
+# para classificar de verdade:
+vercel env rm DRY_RUN production && vercel --prod
+```
 
 ## Pausar
 
