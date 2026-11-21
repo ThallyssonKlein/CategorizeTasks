@@ -24,6 +24,8 @@ type fakeNotion struct {
 	setPage string
 	setProp string
 	setOpt  string
+	// setKind is "select" or "multi_select", whichever setter was called.
+	setKind string
 }
 
 func (f *fakeNotion) GetPage(context.Context, string) (*notion.Page, error) {
@@ -33,8 +35,26 @@ func (f *fakeNotion) GetDataSource(context.Context, string) (*notion.DataSource,
 	return f.ds, nil
 }
 func (f *fakeNotion) SetSelect(_ context.Context, pageID, prop, opt string) error {
-	f.setPage, f.setProp, f.setOpt = pageID, prop, opt
+	f.setPage, f.setProp, f.setOpt, f.setKind = pageID, prop, opt, "select"
 	return nil
+}
+func (f *fakeNotion) SetMultiSelect(_ context.Context, pageID, prop, opt string) error {
+	f.setPage, f.setProp, f.setOpt, f.setKind = pageID, prop, opt, "multi_select"
+	return nil
+}
+
+// multiSelect turns the select fixtures into multi_select ones.
+func multiSelect(page *notion.Page, ds *notion.DataSource, current ...string) {
+	p := page.Properties["Category"]
+	p.Type, p.Select = "multi_select", nil
+	for _, name := range current {
+		p.MultiSelect = append(p.MultiSelect, notion.SelectOption{Name: name})
+	}
+	page.Properties["Category"] = p
+
+	d := ds.Properties["Category"]
+	d.Type, d.MultiSelect, d.Select = "multi_select", d.Select, nil
+	ds.Properties["Category"] = d
 }
 
 type fakeClassifier struct {
@@ -117,6 +137,32 @@ func TestUpdatesCategoryWhenDescriptionChanges(t *testing.T) {
 	}
 	if n.setPage != "page-1" || n.setProp != "Category" || n.setOpt != "Finance" {
 		t.Errorf("SetSelect(%q, %q, %q)", n.setPage, n.setProp, n.setOpt)
+	}
+}
+
+func TestWritesMultiSelectCategory(t *testing.T) {
+	page, ds := newPage(""), newDataSource()
+	multiSelect(page, ds, "Work", "Finance")
+	n := &fakeNotion{page: page, ds: ds}
+	c := &fakeClassifier{answer: "Finance"}
+	rec := send(NewHandler(cfg(), n, c), updatedDesc, sign(updatedDesc))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if n.setKind != "multi_select" || n.setProp != "Category" || n.setOpt != "Finance" {
+		t.Errorf("wrote %s(%q, %q), want multi_select(Category, Finance)", n.setKind, n.setProp, n.setOpt)
+	}
+}
+
+func TestSkipsMultiSelectWhenOnlyThatCategory(t *testing.T) {
+	page, ds := newPage(""), newDataSource()
+	multiSelect(page, ds, "Finance")
+	n := &fakeNotion{page: page, ds: ds}
+	c := &fakeClassifier{answer: "Finance"}
+	send(NewHandler(cfg(), n, c), updatedDesc, sign(updatedDesc))
+	if c.calls != 1 || n.setOpt != "" {
+		t.Errorf("calls=%d set=%q; want classify but no write", c.calls, n.setOpt)
 	}
 }
 

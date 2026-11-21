@@ -2,6 +2,7 @@ package notion
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -44,6 +45,22 @@ func TestRetriesOn429ThenSucceeds(t *testing.T) {
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("calls = %d, want 3", calls.Load())
+	}
+}
+
+func TestSetMultiSelectBody(t *testing.T) {
+	var got string
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = string(b)
+		w.Write([]byte(`{}`))
+	})
+	if err := c.SetMultiSelect(context.Background(), "p", "Task Type", "Work"); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"properties":{"Task Type":{"multi_select":[{"name":"Work"}]}}}`
+	if got != want {
+		t.Errorf("body = %s, want %s", got, want)
 	}
 }
 

@@ -28,7 +28,9 @@ não ficar reenviando.
 1. **Integração Notion:** crie uma em <https://www.notion.so/profile/integrations>,
    copie o token e compartilhe a database com ela (`...` > Connections).
 2. **Database:** precisa de um título, de uma propriedade de texto
-   `Description` e de um `select` `Category` com as opções. Se as suas
+   `Description` e de um `select` ou `multi_select` `Category` com as opções.
+   Em um `multi_select`, a página fica só com a categoria escolhida (os outros
+   valores são substituídos). Se as suas
    propriedades tiverem outros nomes, ajuste
    [`NOTION_DESCRIPTION_PROPERTY` e `NOTION_CATEGORY_PROPERTY`](#variáveis-de-ambiente).
 3. **Deploy:**

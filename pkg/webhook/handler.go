@@ -30,6 +30,7 @@ type Notion interface {
 	GetPage(ctx context.Context, pageID string) (*notion.Page, error)
 	GetDataSource(ctx context.Context, dataSourceID string) (*notion.DataSource, error)
 	SetSelect(ctx context.Context, pageID, property, option string) error
+	SetMultiSelect(ctx context.Context, pageID, property, option string) error
 }
 
 // Classifier picks a category for a task.
@@ -201,8 +202,8 @@ func (h *Handler) process(ctx context.Context, ev Event) error {
 	}
 	descProp, hasDesc := page.Properties[h.cfg.DescriptionProperty]
 	catProp, ok := page.Properties[h.cfg.CategoryProperty]
-	if !ok || catProp.Type != "select" {
-		return permanent("database has no select property %q", h.cfg.CategoryProperty)
+	if !ok || (catProp.Type != "select" && catProp.Type != "multi_select") {
+		return permanent("database has no select or multi_select property %q", h.cfg.CategoryProperty)
 	}
 
 	// Only react to edits of the title or description. This also stops the
@@ -259,10 +260,16 @@ func (h *Handler) process(ctx context.Context, ev Event) error {
 		return err
 	}
 
-	if catProp.Select != nil && catProp.Select.Name == category {
+	if current := catProp.Values(); len(current) == 1 && current[0] == category {
 		return skip("category already %q", category)
 	}
-	if err := h.notion.SetSelect(ctx, page.ID, h.cfg.CategoryProperty, category); err != nil {
+	set := h.notion.SetSelect
+	if catProp.Type == "multi_select" {
+		// A multi_select ends up holding only the chosen category: any other
+		// values on the page are replaced.
+		set = h.notion.SetMultiSelect
+	}
+	if err := set(ctx, page.ID, h.cfg.CategoryProperty, category); err != nil {
 		return fmt.Errorf("set category: %w", err)
 	}
 	log.Printf("event %s: page %s %q -> %q", ev.ID, page.ID, title, category)
@@ -285,15 +292,15 @@ func (h *Handler) saveUsage(ctx context.Context, eventID, pageID, category strin
 }
 
 func categoriesOf(ds *notion.DataSource, property string) ([]classifier.Category, error) {
-	prop, ok := ds.Properties[property]
-	if !ok || prop.Type != "select" || prop.Select == nil {
-		return nil, permanent("data source has no select property %q", property)
+	options, ok := ds.Properties[property].Options()
+	if !ok {
+		return nil, permanent("data source has no select or multi_select property %q", property)
 	}
-	if len(prop.Select.Options) == 0 {
-		return nil, permanent("select property %q has no options; add the categories in Notion", property)
+	if len(options) == 0 {
+		return nil, permanent("property %q has no options; add the categories in Notion", property)
 	}
-	cats := make([]classifier.Category, len(prop.Select.Options))
-	for i, o := range prop.Select.Options {
+	cats := make([]classifier.Category, len(options))
+	for i, o := range options {
 		cats[i] = classifier.Category{Name: o.Name, Description: o.Description}
 	}
 	return cats, nil

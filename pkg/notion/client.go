@@ -1,5 +1,6 @@
 // Package notion is a minimal client for the few Notion API endpoints this
-// webhook needs: retrieve a page, retrieve a data source, and set a select.
+// webhook needs: retrieve a page, retrieve a data source, and set a select or
+// multi_select.
 package notion
 
 import (
@@ -82,11 +83,12 @@ type SelectOption struct {
 }
 
 type PageProperty struct {
-	ID       string        `json:"id"`
-	Type     string        `json:"type"`
-	Title    []RichText    `json:"title,omitempty"`
-	RichText []RichText    `json:"rich_text,omitempty"`
-	Select   *SelectOption `json:"select,omitempty"`
+	ID          string         `json:"id"`
+	Type        string         `json:"type"`
+	Title       []RichText     `json:"title,omitempty"`
+	RichText    []RichText     `json:"rich_text,omitempty"`
+	Select      *SelectOption  `json:"select,omitempty"`
+	MultiSelect []SelectOption `json:"multi_select,omitempty"`
 }
 
 type Parent struct {
@@ -102,13 +104,45 @@ type Page struct {
 	Properties map[string]PageProperty `json:"properties"`
 }
 
+// OptionList is the schema of a select or multi_select property.
+type OptionList = struct {
+	Options []SelectOption `json:"options"`
+}
+
 type DataSourceProperty struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Type   string `json:"type"`
-	Select *struct {
-		Options []SelectOption `json:"options"`
-	} `json:"select,omitempty"`
+	ID          string      `json:"id"`
+	Name        string      `json:"name"`
+	Type        string      `json:"type"`
+	Select      *OptionList `json:"select,omitempty"`
+	MultiSelect *OptionList `json:"multi_select,omitempty"`
+}
+
+// Options returns the options of a select or multi_select property. The bool
+// is false when the property is of another type.
+func (p DataSourceProperty) Options() ([]SelectOption, bool) {
+	switch {
+	case p.Type == "select" && p.Select != nil:
+		return p.Select.Options, true
+	case p.Type == "multi_select" && p.MultiSelect != nil:
+		return p.MultiSelect.Options, true
+	}
+	return nil, false
+}
+
+// Values returns the names currently set on a select or multi_select page
+// property.
+func (p PageProperty) Values() []string {
+	if p.Type == "multi_select" {
+		names := make([]string, len(p.MultiSelect))
+		for i, o := range p.MultiSelect {
+			names[i] = o.Name
+		}
+		return names
+	}
+	if p.Select != nil {
+		return []string{p.Select.Name}
+	}
+	return nil
 }
 
 type DataSource struct {
@@ -138,6 +172,17 @@ func (c *Client) SetSelect(ctx context.Context, pageID, property, option string)
 	body := map[string]any{
 		"properties": map[string]any{
 			property: map[string]any{"select": map[string]string{"name": option}},
+		},
+	}
+	return c.do(ctx, http.MethodPatch, "/pages/"+pageID, body, nil)
+}
+
+// SetMultiSelect replaces the values of the multi_select property named
+// property with the single option called option.
+func (c *Client) SetMultiSelect(ctx context.Context, pageID, property, option string) error {
+	body := map[string]any{
+		"properties": map[string]any{
+			property: map[string]any{"multi_select": []map[string]string{{"name": option}}},
 		},
 	}
 	return c.do(ctx, http.MethodPatch, "/pages/"+pageID, body, nil)
