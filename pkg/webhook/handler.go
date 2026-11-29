@@ -41,8 +41,9 @@ type Classifier interface {
 
 type Config struct {
 	// Secret is the verification_token Notion sent when the subscription was
-	// created. It signs every event. Empty disables signature checks, which
-	// is only meant for the first deploy, before you have the token.
+	// created. It signs every event. While empty, every event is rejected and
+	// only the verification request is accepted, so the token can be read
+	// from the logs.
 	Secret string
 	// DatabaseID, if set, limits processing to pages of that database.
 	DatabaseID string
@@ -131,16 +132,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The one-time verification request is unsigned. Log the token so it
-	// can be pasted into Notion and saved as NOTION_WEBHOOK_SECRET.
-	if ev.VerificationToken != "" {
+	// can be pasted into Notion and saved as NOTION_WEBHOOK_SECRET. Only
+	// while there is no secret: afterwards it must be signed like any other
+	// request, so strangers cannot write a fake token to the logs.
+	if h.cfg.Secret == "" && ev.VerificationToken != "" {
 		log.Printf("notion verification_token: %s", ev.VerificationToken)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
+	// Fail closed: without a secret nothing can be authenticated.
 	if h.cfg.Secret == "" {
-		log.Printf("warning: NOTION_WEBHOOK_SECRET is not set; accepting unsigned event %s", ev.ID)
-	} else if !validSignature(body, r.Header.Get("X-Notion-Signature"), h.cfg.Secret) {
+		log.Printf("rejected unsigned request: NOTION_WEBHOOK_SECRET is not set")
+		http.Error(w, "webhook secret not configured", http.StatusUnauthorized)
+		return
+	}
+	if !validSignature(body, r.Header.Get("X-Notion-Signature"), h.cfg.Secret) {
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return
 	}

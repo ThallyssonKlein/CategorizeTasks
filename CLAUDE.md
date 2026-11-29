@@ -19,7 +19,7 @@ vercel --prod                                  # deploy; env var changes only ap
 ## Architecture
 
 - `api/webhook.go`: thin Vercel entrypoint (`Handler`) delegating to `pkg/webhook`. `cmd/local` runs the same handler locally.
-- `pkg/webhook/handler.go`: the whole flow. Verify the HMAC signature (`X-Notion-Signature`, skipped until `NOTION_WEBHOOK_SECRET` exists), then pause/dry-run checks, fetch the page, run the anti-loop filter (`touches()`), read categories, classify, and write the select.
+- `pkg/webhook/handler.go`: the whole flow. Verify the HMAC signature (`X-Notion-Signature`; fails closed: without `NOTION_WEBHOOK_SECRET` every event gets 401, and only then is the `verification_token` request accepted and logged), then pause/dry-run checks, fetch the page, run the anti-loop filter (`touches()`), read categories, classify, and write the select.
   - Anti-loop: on `page.properties_updated`, only proceed if `updated_properties` contains the title or Description property ID. Our own Category write is therefore ignored.
   - Transient failures (429/5xx/timeout) return 503 so Notion redelivers. Config errors are logged and return 200 to stop retries.
   - `WEBHOOK_PAUSED=true` returns 200 and drops events. They are not queued.

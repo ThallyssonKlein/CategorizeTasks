@@ -51,7 +51,15 @@ não ficar reenviando.
    vercel env add NOTION_WEBHOOK_SECRET
    vercel --prod
    ```
-   Até essa variável existir, os eventos são aceitos sem checar a assinatura.
+   Até essa variável existir, todos os eventos são rejeitados com 401. Só o
+   pedido de verificação é aceito.
+
+   Depois que ela existe, um `verification_token` sem assinatura também é
+   rejeitado e não aparece nos logs. Para verificar de novo (nova assinatura
+   ou *Resend token*), remova a variável e faça o redeploy antes:
+   ```bash
+   vercel env rm NOTION_WEBHOOK_SECRET production && vercel --prod
+   ```
 
 ## Variáveis de ambiente
 
@@ -63,7 +71,7 @@ não ficar reenviando.
 | `NOTION_CATEGORY_PROPERTY` | não | `Category` | Nome da propriedade `select` onde a categoria é escrita e de onde as opções são lidas. |
 | `NOTION_FALLBACK_CATEGORY` | não | `Não encontrado` | Categoria gravada quando o modelo não encontra encaixe. |
 | `NOTION_DATABASE_ID` | não | | Se definido, só processa páginas dessa database. |
-| `NOTION_WEBHOOK_SECRET` | não | | `verification_token` do Notion. Sem ele, a assinatura não é checada. |
+| `NOTION_WEBHOOK_SECRET` | sim, após a verificação | | `verification_token` do Notion. Sem ele, todos os eventos são rejeitados. |
 | `WEBHOOK_PAUSED` | não | | `true` descarta os eventos (ver [Pausar](#pausar)). |
 | `DRY_RUN` | não | | `true` liga o [modo dry-run](#dry-run-só-contar-tokens). |
 | `MONGODB_URI` | não | | Liga o registro de uso por evento. Sem ela, nada é salvo. |

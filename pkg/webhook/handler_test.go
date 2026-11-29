@@ -1,11 +1,13 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -227,11 +229,61 @@ func TestRejectsBadSignature(t *testing.T) {
 	}
 }
 
-func TestVerificationRequestIsAccepted(t *testing.T) {
+const verification = `{"verification_token":"secret_abc"}`
+
+// captureLog returns what the handler logs during the test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	var buf bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	return &buf
+}
+
+func TestVerificationRequestWithoutSecretLogsToken(t *testing.T) {
+	conf := cfg()
+	conf.Secret = ""
+	logs := captureLog(t)
 	c := &fakeClassifier{}
-	rec := send(NewHandler(cfg(), &fakeNotion{}, c), `{"verification_token":"secret_abc"}`, "")
+	rec := send(NewHandler(conf, &fakeNotion{}, c), verification, "")
 	if rec.Code != http.StatusOK || c.calls != 0 {
 		t.Errorf("status=%d calls=%d", rec.Code, c.calls)
+	}
+	if !strings.Contains(logs.String(), "notion verification_token: secret_abc") {
+		t.Errorf("token not logged: %q", logs.String())
+	}
+}
+
+func TestRejectsUnsignedVerificationWhenSecretSet(t *testing.T) {
+	logs := captureLog(t)
+	rec := send(NewHandler(cfg(), &fakeNotion{}, &fakeClassifier{}), verification, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want 401", rec.Code)
+	}
+	if strings.Contains(logs.String(), "secret_abc") {
+		t.Errorf("unauthenticated token was logged: %q", logs.String())
+	}
+}
+
+func TestRejectsEventsWithoutSecret(t *testing.T) {
+	mac := hmac.New(sha256.New, nil)
+	mac.Write([]byte(updatedDesc))
+	signatures := map[string]string{
+		"unsigned":              "",
+		"signed with test key":  sign(updatedDesc),
+		"signed with empty key": "sha256=" + hex.EncodeToString(mac.Sum(nil)),
+	}
+	for name, signature := range signatures {
+		t.Run(name, func(t *testing.T) {
+			conf := cfg()
+			conf.Secret = ""
+			n := &fakeNotion{page: newPage(""), ds: newDataSource()}
+			c := &fakeClassifier{answer: "Finance"}
+			rec := send(NewHandler(conf, n, c), updatedDesc, signature)
+			if rec.Code != http.StatusUnauthorized || c.calls != 0 || n.setOpt != "" {
+				t.Errorf("status=%d calls=%d set=%q; want 401 without work", rec.Code, c.calls, n.setOpt)
+			}
+		})
 	}
 }
 
