@@ -125,3 +125,7 @@ go run ./cmd/local     # http://localhost:8080/api/webhook
 ngrok http 8080        # URL pública para o Notion
 go test ./...
 ```
+
+## Licença
+
+[MIT](LICENSE)
