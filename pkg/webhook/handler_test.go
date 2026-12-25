@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,14 +21,12 @@ import (
 const secret = "secret_test"
 
 type fakeNotion struct {
-	page    *notion.Page
-	ds      *notion.DataSource
-	getErr  error
+	page   *notion.Page
+	ds     *notion.DataSource
+	getErr error
+	// writes holds the choices of each SetOptions call.
+	writes  [][]notion.Choice
 	setPage string
-	setProp string
-	setOpt  string
-	// setKind is "select" or "multi_select", whichever setter was called.
-	setKind string
 }
 
 func (f *fakeNotion) GetPage(context.Context, string) (*notion.Page, error) {
@@ -36,12 +35,9 @@ func (f *fakeNotion) GetPage(context.Context, string) (*notion.Page, error) {
 func (f *fakeNotion) GetDataSource(context.Context, string) (*notion.DataSource, error) {
 	return f.ds, nil
 }
-func (f *fakeNotion) SetSelect(_ context.Context, pageID, prop, opt string) error {
-	f.setPage, f.setProp, f.setOpt, f.setKind = pageID, prop, opt, "select"
-	return nil
-}
-func (f *fakeNotion) SetMultiSelect(_ context.Context, pageID, prop, opt string) error {
-	f.setPage, f.setProp, f.setOpt, f.setKind = pageID, prop, opt, "multi_select"
+func (f *fakeNotion) SetOptions(_ context.Context, pageID string, choices []notion.Choice) error {
+	f.setPage = pageID
+	f.writes = append(f.writes, choices)
 	return nil
 }
 
@@ -59,25 +55,64 @@ func multiSelect(page *notion.Page, ds *notion.DataSource, current ...string) {
 	ds.Properties["Category"] = d
 }
 
+// addSelect adds a select property to both fixtures.
+func addSelect(page *notion.Page, ds *notion.DataSource, name, current string, options ...string) {
+	var sel *notion.SelectOption
+	if current != "" {
+		sel = &notion.SelectOption{Name: current}
+	}
+	page.Properties[name] = notion.PageProperty{ID: name, Type: "select", Select: sel}
+	list := &notion.OptionList{}
+	for _, o := range options {
+		list.Options = append(list.Options, notion.SelectOption{Name: o})
+	}
+	ds.Properties[name] = notion.DataSourceProperty{ID: name, Name: name, Type: "select", Select: list}
+}
+
 type fakeClassifier struct {
-	answer string
-	err    error
-	calls  int
-	title  string
-	desc   string
+	// answer is given to the first field; answers, when set, covers them all.
+	answer  string
+	answers []string
+	err     error
+	calls   int
+	title   string
+	desc    string
+	fields  []classifier.Field
 	// estimates counts Estimate calls.
 	estimates int
 }
 
-func (f *fakeClassifier) Classify(_ context.Context, title, desc string, _ []classifier.Category) (string, classifier.Usage, error) {
+func (f *fakeClassifier) Classify(_ context.Context, title, desc string, fields []classifier.Field) ([]string, classifier.Usage, error) {
 	f.calls++
-	f.title, f.desc = title, desc
-	return f.answer, classifier.Usage{Model: "test", InputTokens: 10, OutputTokens: 5}, f.err
+	f.title, f.desc, f.fields = title, desc, fields
+	u := classifier.Usage{Model: "test", InputTokens: 10, OutputTokens: 5}
+	if f.err != nil {
+		return nil, u, f.err
+	}
+	if f.answers != nil {
+		return f.answers, u, nil
+	}
+	return []string{f.answer}, u, nil
 }
 
-func (f *fakeClassifier) Estimate(_ context.Context, _, _ string, _ []classifier.Category) (classifier.Usage, error) {
+func (f *fakeClassifier) Estimate(context.Context, string, string, []classifier.Field) (classifier.Usage, error) {
 	f.estimates++
 	return classifier.Usage{Model: "test", InputTokens: 10, OutputTokens: 5, Estimated: true}, f.err
+}
+
+// written returns the choices written to Notion as "property=option" pairs.
+func written(n *fakeNotion) string {
+	var out []string
+	for _, call := range n.writes {
+		for _, c := range call {
+			pair := c.Property + "=" + c.Option
+			if c.Multi {
+				pair += " (multi)"
+			}
+			out = append(out, pair)
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 func newPage(category string) *notion.Page {
@@ -121,7 +156,7 @@ func send(h http.Handler, body, signature string) *httptest.ResponseRecorder {
 }
 
 func cfg() Config {
-	return Config{Secret: secret, DatabaseID: "1234abcd", DescriptionProperty: "Description", CategoryProperty: "Category"}
+	return Config{Secret: secret, DatabaseID: "1234abcd", DescriptionProperty: "Description", CategoryProperties: []string{"Category"}}
 }
 
 const updatedDesc = `{"id":"ev1","type":"page.properties_updated","entity":{"id":"page-1","type":"page"},"data":{"updated_properties":["%3AUPp"]}}`
@@ -137,8 +172,8 @@ func TestUpdatesCategoryWhenDescriptionChanges(t *testing.T) {
 	if c.title != "Pay rent" || c.desc != "monthly bill" {
 		t.Errorf("classified %q / %q", c.title, c.desc)
 	}
-	if n.setPage != "page-1" || n.setProp != "Category" || n.setOpt != "Finance" {
-		t.Errorf("SetSelect(%q, %q, %q)", n.setPage, n.setProp, n.setOpt)
+	if n.setPage != "page-1" || written(n) != "Category=Finance" {
+		t.Errorf("wrote %q on %q", written(n), n.setPage)
 	}
 }
 
@@ -152,8 +187,8 @@ func TestWritesMultiSelectCategory(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
 	}
-	if n.setKind != "multi_select" || n.setProp != "Category" || n.setOpt != "Finance" {
-		t.Errorf("wrote %s(%q, %q), want multi_select(Category, Finance)", n.setKind, n.setProp, n.setOpt)
+	if written(n) != "Category=Finance (multi)" {
+		t.Errorf("wrote %q", written(n))
 	}
 }
 
@@ -163,8 +198,8 @@ func TestSkipsMultiSelectWhenOnlyThatCategory(t *testing.T) {
 	n := &fakeNotion{page: page, ds: ds}
 	c := &fakeClassifier{answer: "Finance"}
 	send(NewHandler(cfg(), n, c), updatedDesc, sign(updatedDesc))
-	if c.calls != 1 || n.setOpt != "" {
-		t.Errorf("calls=%d set=%q; want classify but no write", c.calls, n.setOpt)
+	if c.calls != 1 || written(n) != "" {
+		t.Errorf("calls=%d set=%q; want classify but no write", c.calls, written(n))
 	}
 }
 
@@ -174,8 +209,8 @@ func TestIgnoresOwnCategoryWrite(t *testing.T) {
 	c := &fakeClassifier{answer: "Finance"}
 	rec := send(NewHandler(cfg(), n, c), body, sign(body))
 
-	if rec.Code != http.StatusOK || c.calls != 0 || n.setOpt != "" {
-		t.Errorf("status=%d calls=%d set=%q; want no work", rec.Code, c.calls, n.setOpt)
+	if rec.Code != http.StatusOK || c.calls != 0 || written(n) != "" {
+		t.Errorf("status=%d calls=%d set=%q; want no work", rec.Code, c.calls, written(n))
 	}
 }
 
@@ -184,8 +219,8 @@ func TestClassifiesNewPage(t *testing.T) {
 	n := &fakeNotion{page: newPage(""), ds: newDataSource()}
 	c := &fakeClassifier{answer: "Work"}
 	send(NewHandler(cfg(), n, c), body, sign(body))
-	if n.setOpt != "Work" {
-		t.Errorf("set = %q, want Work", n.setOpt)
+	if written(n) != "Category=Work" {
+		t.Errorf("wrote %q, want Category=Work", written(n))
 	}
 }
 
@@ -193,8 +228,8 @@ func TestSkipsWriteWhenCategoryUnchanged(t *testing.T) {
 	n := &fakeNotion{page: newPage("Finance"), ds: newDataSource()}
 	c := &fakeClassifier{answer: "Finance"}
 	send(NewHandler(cfg(), n, c), updatedDesc, sign(updatedDesc))
-	if c.calls != 1 || n.setOpt != "" {
-		t.Errorf("calls=%d set=%q; want classify but no write", c.calls, n.setOpt)
+	if c.calls != 1 || written(n) != "" {
+		t.Errorf("calls=%d set=%q; want classify but no write", c.calls, written(n))
 	}
 }
 
@@ -215,8 +250,8 @@ func TestPausedSkipsProcessing(t *testing.T) {
 	n := &fakeNotion{page: newPage(""), ds: newDataSource()}
 	cls := &fakeClassifier{answer: "Finance"}
 	rec := send(NewHandler(c, n, cls), updatedDesc, sign(updatedDesc))
-	if rec.Code != http.StatusOK || cls.calls != 0 || n.setOpt != "" {
-		t.Errorf("status=%d calls=%d set=%q; want ack without work", rec.Code, cls.calls, n.setOpt)
+	if rec.Code != http.StatusOK || cls.calls != 0 || written(n) != "" {
+		t.Errorf("status=%d calls=%d set=%q; want ack without work", rec.Code, cls.calls, written(n))
 	}
 }
 
@@ -280,8 +315,8 @@ func TestRejectsEventsWithoutSecret(t *testing.T) {
 			n := &fakeNotion{page: newPage(""), ds: newDataSource()}
 			c := &fakeClassifier{answer: "Finance"}
 			rec := send(NewHandler(conf, n, c), updatedDesc, signature)
-			if rec.Code != http.StatusUnauthorized || c.calls != 0 || n.setOpt != "" {
-				t.Errorf("status=%d calls=%d set=%q; want 401 without work", rec.Code, c.calls, n.setOpt)
+			if rec.Code != http.StatusUnauthorized || c.calls != 0 || written(n) != "" {
+				t.Errorf("status=%d calls=%d set=%q; want 401 without work", rec.Code, c.calls, written(n))
 			}
 		})
 	}
@@ -308,5 +343,82 @@ func TestRetryableErrors(t *testing.T) {
 				t.Errorf("status = %d, want %d", rec.Code, tc.want)
 			}
 		})
+	}
+}
+
+// fourFields configures four properties on fixtures that have them all.
+func fourFields() (Config, *fakeNotion) {
+	page, ds := newPage(""), newDataSource()
+	addSelect(page, ds, "Task Cost", "Low", "Low", "High")
+	addSelect(page, ds, "Priority", "", "P1", "P2")
+	addSelect(page, ds, "Task Source", "", "Email", "Unknown")
+	conf := cfg()
+	conf.CategoryProperties = []string{"Category", "Task Cost", "Priority", "Task Source"}
+	conf.FallbackCategory = "Unknown"
+	return conf, &fakeNotion{page: page, ds: ds}
+}
+
+func TestFillsEveryPropertyWithOneCallAndOneWrite(t *testing.T) {
+	conf, n := fourFields()
+	c := &fakeClassifier{answers: []string{"Finance", "Low", "P1", "Email"}}
+	send(NewHandler(conf, n, c), updatedDesc, sign(updatedDesc))
+
+	if c.calls != 1 || len(c.fields) != 4 || len(n.writes) != 1 {
+		t.Fatalf("calls=%d fields=%d writes=%d; want 1, 4, 1", c.calls, len(c.fields), len(n.writes))
+	}
+	// Task Cost already holds "Low", so it is not written again.
+	if want := "Category=Finance, Priority=P1, Task Source=Email"; written(n) != want {
+		t.Errorf("wrote %q, want %q", written(n), want)
+	}
+}
+
+func TestFallbackOnlyWhereTheOptionExists(t *testing.T) {
+	conf, n := fourFields()
+	c := &fakeClassifier{err: classifier.ErrBadAnswer}
+	rec := send(NewHandler(conf, n, c), updatedDesc, sign(updatedDesc))
+
+	if rec.Code != http.StatusOK || written(n) != "Task Source=Unknown" {
+		t.Errorf("status=%d wrote %q; want only Task Source=Unknown", rec.Code, written(n))
+	}
+	for _, f := range c.fields {
+		if want := map[string]string{"Task Source": "Unknown"}[f.Name]; f.Fallback != want {
+			t.Errorf("%s: fallback = %q, want %q", f.Name, f.Fallback, want)
+		}
+	}
+}
+
+func TestUnusablePropertiesDoNotBlockTheOthers(t *testing.T) {
+	conf, n := fourFields()
+	n.page.Properties["Task Cost"] = notion.PageProperty{ID: "cost", Type: "number"}
+	delete(n.page.Properties, "Priority")
+	addSelect(n.page, n.ds, "Task Source", "")
+	c := &fakeClassifier{answers: []string{"Finance"}}
+	send(NewHandler(conf, n, c), updatedDesc, sign(updatedDesc))
+
+	if written(n) != "Category=Finance" {
+		t.Errorf("wrote %q, want Category=Finance", written(n))
+	}
+}
+
+func TestIgnoresOwnWriteOfAllProperties(t *testing.T) {
+	body := `{"id":"ev4","type":"page.properties_updated","entity":{"id":"page-1","type":"page"},"data":{"updated_properties":["cat%40","Task Cost","Priority","Task Source"]}}`
+	conf, n := fourFields()
+	c := &fakeClassifier{}
+	send(NewHandler(conf, n, c), body, sign(body))
+	if c.calls != 0 || len(n.writes) != 0 {
+		t.Errorf("calls=%d writes=%d; want no work", c.calls, len(n.writes))
+	}
+}
+
+func TestConfigFromEnv(t *testing.T) {
+	t.Setenv("NOTION_CATEGORY_PROPERTY", " Task Type, Task Cost ,,Priority,Task Type")
+	t.Setenv("NOTION_DESCRIPTION_PROPERTY", "")
+	t.Setenv("NOTION_FALLBACK_CATEGORY", "")
+	got := ConfigFromEnv()
+	if want := []string{"Task Type", "Task Cost", "Priority"}; !slices.Equal(got.CategoryProperties, want) {
+		t.Errorf("properties = %q, want %q", got.CategoryProperties, want)
+	}
+	if got.DescriptionProperty != "" || got.FallbackCategory != "" {
+		t.Errorf("built-in defaults: description=%q fallback=%q", got.DescriptionProperty, got.FallbackCategory)
 	}
 }

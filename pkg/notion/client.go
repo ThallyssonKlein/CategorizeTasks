@@ -1,6 +1,6 @@
 // Package notion is a minimal client for the few Notion API endpoints this
-// webhook needs: retrieve a page, retrieve a data source, and set a select or
-// multi_select.
+// webhook needs: retrieve a page, retrieve a data source, and set select or
+// multi_select properties.
 package notion
 
 import (
@@ -166,26 +166,26 @@ func (c *Client) GetDataSource(ctx context.Context, dataSourceID string) (*DataS
 	return &ds, nil
 }
 
-// SetSelect sets the select property named property on a page to the option
-// called option.
-func (c *Client) SetSelect(ctx context.Context, pageID, property, option string) error {
-	body := map[string]any{
-		"properties": map[string]any{
-			property: map[string]any{"select": map[string]string{"name": option}},
-		},
-	}
-	return c.do(ctx, http.MethodPatch, "/pages/"+pageID, body, nil)
+// Choice is the option to set on one select or multi_select property.
+type Choice struct {
+	Property string
+	Option   string
+	Multi    bool
 }
 
-// SetMultiSelect replaces the values of the multi_select property named
-// property with the single option called option.
-func (c *Client) SetMultiSelect(ctx context.Context, pageID, property, option string) error {
-	body := map[string]any{
-		"properties": map[string]any{
-			property: map[string]any{"multi_select": []map[string]string{{"name": option}}},
-		},
+// SetOptions writes every choice to the page in a single request. A
+// multi_select ends up holding only the chosen option.
+func (c *Client) SetOptions(ctx context.Context, pageID string, choices []Choice) error {
+	properties := make(map[string]any, len(choices))
+	for _, ch := range choices {
+		option := map[string]string{"name": ch.Option}
+		if ch.Multi {
+			properties[ch.Property] = map[string]any{"multi_select": []map[string]string{option}}
+		} else {
+			properties[ch.Property] = map[string]any{"select": option}
+		}
 	}
-	return c.do(ctx, http.MethodPatch, "/pages/"+pageID, body, nil)
+	return c.do(ctx, http.MethodPatch, "/pages/"+pageID, map[string]any{"properties": properties}, nil)
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {

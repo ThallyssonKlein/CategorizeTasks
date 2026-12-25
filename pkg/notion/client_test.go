@@ -40,7 +40,7 @@ func TestRetriesOn429ThenSucceeds(t *testing.T) {
 		}
 		w.Write([]byte(`{}`))
 	})
-	if err := c.SetSelect(context.Background(), "p", "Cat", "x"); err != nil {
+	if err := c.SetOptions(context.Background(), "p", []Choice{{Property: "Cat", Option: "x"}}); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() != 3 {
@@ -48,19 +48,23 @@ func TestRetriesOn429ThenSucceeds(t *testing.T) {
 	}
 }
 
-func TestSetMultiSelectBody(t *testing.T) {
-	var got string
+func TestSetOptionsWritesEveryPropertyInOneRequest(t *testing.T) {
+	var got []string
 	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
-		got = string(b)
+		got = append(got, string(b))
 		w.Write([]byte(`{}`))
 	})
-	if err := c.SetMultiSelect(context.Background(), "p", "Task Type", "Work"); err != nil {
+	err := c.SetOptions(context.Background(), "p", []Choice{
+		{Property: "Priority", Option: "High"},
+		{Property: "Task Source", Option: "Work", Multi: true},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"properties":{"Task Type":{"multi_select":[{"name":"Work"}]}}}`
-	if got != want {
-		t.Errorf("body = %s, want %s", got, want)
+	want := `{"properties":{"Priority":{"select":{"name":"High"}},"Task Source":{"multi_select":[{"name":"Work"}]}}}`
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("bodies = %q, want one %s", got, want)
 	}
 }
 
@@ -71,7 +75,7 @@ func TestGivesUpAfterMaxRetries(t *testing.T) {
 		w.Header().Set("Retry-After", "0")
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
-	if err := c.SetSelect(context.Background(), "p", "Cat", "x"); err == nil {
+	if err := c.SetOptions(context.Background(), "p", []Choice{{Property: "Cat", Option: "x"}}); err == nil {
 		t.Fatal("want error")
 	}
 	if calls.Load() != maxRetries+1 {
@@ -85,7 +89,7 @@ func TestDoesNotRetryOn400(t *testing.T) {
 		calls.Add(1)
 		w.WriteHeader(http.StatusBadRequest)
 	})
-	_ = c.SetSelect(context.Background(), "p", "Cat", "x")
+	_ = c.SetOptions(context.Background(), "p", []Choice{{Property: "Cat", Option: "x"}})
 	if calls.Load() != 1 {
 		t.Fatalf("calls = %d, want 1", calls.Load())
 	}
@@ -96,7 +100,7 @@ func TestLimiterThrottlesRequests(t *testing.T) {
 	c.limiter = rate.NewLimiter(rate.Every(100*time.Millisecond), 1)
 	start := time.Now()
 	for range 3 {
-		if err := c.SetSelect(context.Background(), "p", "Cat", "x"); err != nil {
+		if err := c.SetOptions(context.Background(), "p", []Choice{{Property: "Cat", Option: "x"}}); err != nil {
 			t.Fatal(err)
 		}
 	}

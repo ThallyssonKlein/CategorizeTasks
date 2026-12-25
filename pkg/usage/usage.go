@@ -13,6 +13,12 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
+// Choice is the option the model picked for one property.
+type Choice struct {
+	Property string `bson:"property"`
+	Option   string `bson:"option"`
+}
+
 // Record is one classification call.
 type Record struct {
 	// EventID is the Notion event ID and doubles as the document _id, so a
@@ -25,7 +31,7 @@ type Record struct {
 	OutputTokens     int64     `bson:"output_tokens"`
 	CacheReadTokens  int64     `bson:"cache_read_tokens"`
 	CacheWriteTokens int64     `bson:"cache_write_tokens"`
-	Category         string    `bson:"category"`
+	Categories       []Choice  `bson:"categories"`
 	DryRun           bool      `bson:"dry_run"`
 	// Estimated marks records where the model was not run: input tokens are
 	// exact (count_tokens), output tokens are an estimate.

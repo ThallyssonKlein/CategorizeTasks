@@ -1,5 +1,5 @@
-// Package webhook receives Notion webhook events and fills a select property
-// with a category chosen by Claude from the page's title and description.
+// Package webhook receives Notion webhook events and fills select properties
+// with options chosen by Claude from the page's title and description.
 package webhook
 
 import (
@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,14 +30,13 @@ import (
 type Notion interface {
 	GetPage(ctx context.Context, pageID string) (*notion.Page, error)
 	GetDataSource(ctx context.Context, dataSourceID string) (*notion.DataSource, error)
-	SetSelect(ctx context.Context, pageID, property, option string) error
-	SetMultiSelect(ctx context.Context, pageID, property, option string) error
+	SetOptions(ctx context.Context, pageID string, choices []notion.Choice) error
 }
 
-// Classifier picks a category for a task.
+// Classifier picks one option per field for a task.
 type Classifier interface {
-	Classify(ctx context.Context, title, description string, categories []classifier.Category) (string, classifier.Usage, error)
-	Estimate(ctx context.Context, title, description string, categories []classifier.Category) (classifier.Usage, error)
+	Classify(ctx context.Context, title, description string, fields []classifier.Field) ([]string, classifier.Usage, error)
+	Estimate(ctx context.Context, title, description string, fields []classifier.Field) (classifier.Usage, error)
 }
 
 type Config struct {
@@ -47,13 +47,14 @@ type Config struct {
 	Secret string
 	// DatabaseID, if set, limits processing to pages of that database.
 	DatabaseID string
-	// DescriptionProperty and CategoryProperty are property names in the
-	// database. The title property is found by type.
+	// DescriptionProperty and CategoryProperties are property names in the
+	// database. The title property is found by type. CategoryProperties are
+	// the select or multi_select properties to fill.
 	DescriptionProperty string
-	CategoryProperty    string
-	// FallbackCategory is the select option used when the model cannot pick
-	// one (refusal, truncation, invalid answer). It must exist in the select.
-	// Empty disables the fallback.
+	CategoryProperties  []string
+	// FallbackCategory is the option used when the model cannot pick one
+	// (nothing fits, refusal, truncation, invalid answer). It only applies to
+	// the properties that have that option. Empty disables the fallback.
 	FallbackCategory string
 	// DryRun never runs the model nor writes to Notion: it only counts the
 	// tokens a classification would use (free count_tokens call) and saves them.
@@ -62,17 +63,29 @@ type Config struct {
 	Paused bool
 }
 
-// ConfigFromEnv reads the configuration from environment variables.
+// ConfigFromEnv reads the configuration from environment variables. No
+// property or option name has a built-in default.
 func ConfigFromEnv() Config {
 	return Config{
 		Secret:              os.Getenv("NOTION_WEBHOOK_SECRET"),
 		DatabaseID:          os.Getenv("NOTION_DATABASE_ID"),
-		DescriptionProperty: envOr("NOTION_DESCRIPTION_PROPERTY", "Description"),
-		CategoryProperty:    envOr("NOTION_CATEGORY_PROPERTY", "Category"),
-		FallbackCategory:    envOr("NOTION_FALLBACK_CATEGORY", "Não encontrado"),
+		DescriptionProperty: os.Getenv("NOTION_DESCRIPTION_PROPERTY"),
+		CategoryProperties:  splitList(os.Getenv("NOTION_CATEGORY_PROPERTY")),
+		FallbackCategory:    os.Getenv("NOTION_FALLBACK_CATEGORY"),
 		DryRun:              os.Getenv("DRY_RUN") == "true",
 		Paused:              os.Getenv("WEBHOOK_PAUSED") == "true",
 	}
+}
+
+// splitList splits a comma-separated value, ignoring blanks and repeats.
+func splitList(value string) []string {
+	var items []string
+	for item := range strings.SplitSeq(value, ",") {
+		if item = strings.TrimSpace(item); item != "" && !slices.Contains(items, item) {
+			items = append(items, item)
+		}
+	}
+	return items
 }
 
 type Handler struct {
@@ -208,14 +221,13 @@ func (h *Handler) process(ctx context.Context, ev Event) error {
 		return permanent("page has no title property")
 	}
 	descProp, hasDesc := page.Properties[h.cfg.DescriptionProperty]
-	catProp, ok := page.Properties[h.cfg.CategoryProperty]
-	if !ok || (catProp.Type != "select" && catProp.Type != "multi_select") {
-		return permanent("database has no select or multi_select property %q", h.cfg.CategoryProperty)
+	if len(h.cfg.CategoryProperties) == 0 {
+		return permanent("NOTION_CATEGORY_PROPERTY is not set")
 	}
 
 	// Only react to edits of the title or description. This also stops the
-	// loop: our own write to the category fires another properties_updated
-	// event, which lists only the category property.
+	// loop: our own write fires another properties_updated event, which
+	// lists only the properties we filled.
 	if ev.Type == "page.properties_updated" {
 		watched := []string{titleProp.ID}
 		if hasDesc {
@@ -239,51 +251,119 @@ func (h *Handler) process(ctx context.Context, ev Event) error {
 	if err != nil {
 		return fmt.Errorf("get data source: %w", err)
 	}
-	categories, err := categoriesOf(ds, h.cfg.CategoryProperty)
-	if err != nil {
-		return err
+	targets := h.targets(ev.ID, page, ds)
+	if len(targets) == 0 {
+		return permanent("none of the properties %q can be filled", h.cfg.CategoryProperties)
+	}
+	fields := make([]classifier.Field, len(targets))
+	for i, t := range targets {
+		fields[i] = t.field
 	}
 
 	if h.cfg.DryRun {
-		u, err := h.classifier.Estimate(ctx, title, description, categories)
+		u, err := h.classifier.Estimate(ctx, title, description, fields)
 		if err != nil {
 			return err
 		}
-		h.saveUsage(ctx, ev.ID, page.ID, "", u)
+		h.saveUsage(ctx, ev.ID, page.ID, nil, u)
 		log.Printf("event %s: dry-run: page %s %q: ~%d input + ~%d output tokens (not classified)",
 			ev.ID, page.ID, title, u.InputTokens, u.OutputTokens)
 		return nil
 	}
 
-	category, u, err := h.classifier.Classify(ctx, title, description, categories)
-	if errors.Is(err, classifier.ErrBadAnswer) && h.cfg.FallbackCategory != "" {
-		log.Printf("event %s: page %s: %v; using %q", ev.ID, page.ID, err, h.cfg.FallbackCategory)
-		category, err = h.cfg.FallbackCategory, nil
+	answers, u, err := h.classifier.Classify(ctx, title, description, fields)
+	if errors.Is(err, classifier.ErrBadAnswer) {
+		if fallbacks, ok := fallbacksOf(fields); ok {
+			log.Printf("event %s: page %s: %v; using %q", ev.ID, page.ID, err, h.cfg.FallbackCategory)
+			answers, err = fallbacks, nil
+		}
+	}
+
+	// An empty answer leaves its property untouched.
+	var chosen []usage.Choice
+	var writes []notion.Choice
+	var summary []string
+	for i, answer := range answers {
+		if answer == "" {
+			continue
+		}
+		t := targets[i]
+		chosen = append(chosen, usage.Choice{Property: t.field.Name, Option: answer})
+		if len(t.current) == 1 && t.current[0] == answer {
+			continue
+		}
+		writes = append(writes, notion.Choice{Property: t.field.Name, Option: answer, Multi: t.multi})
+		summary = append(summary, fmt.Sprintf("%q=%q", t.field.Name, answer))
 	}
 	if u.Model != "" {
-		h.saveUsage(ctx, ev.ID, page.ID, category, u)
+		h.saveUsage(ctx, ev.ID, page.ID, chosen, u)
 	}
 	if err != nil {
 		return err
 	}
 
-	if current := catProp.Values(); len(current) == 1 && current[0] == category {
-		return skip("category already %q", category)
+	if len(writes) == 0 {
+		return skip("nothing to change")
 	}
-	set := h.notion.SetSelect
-	if catProp.Type == "multi_select" {
-		// A multi_select ends up holding only the chosen category: any other
-		// values on the page are replaced.
-		set = h.notion.SetMultiSelect
+	if err := h.notion.SetOptions(ctx, page.ID, writes); err != nil {
+		return fmt.Errorf("set properties: %w", err)
 	}
-	if err := set(ctx, page.ID, h.cfg.CategoryProperty, category); err != nil {
-		return fmt.Errorf("set category: %w", err)
-	}
-	log.Printf("event %s: page %s %q -> %q", ev.ID, page.ID, title, category)
+	log.Printf("event %s: page %s %q -> %s", ev.ID, page.ID, title, strings.Join(summary, ", "))
 	return nil
 }
 
-func (h *Handler) saveUsage(ctx context.Context, eventID, pageID, category string, u classifier.Usage) {
+// target is a property of one page that can be filled.
+type target struct {
+	field   classifier.Field
+	multi   bool
+	current []string
+}
+
+// targets returns the configured properties that can be filled on the page.
+// The others are logged and skipped, so one bad name does not block the rest.
+func (h *Handler) targets(eventID string, page *notion.Page, ds *notion.DataSource) []target {
+	var targets []target
+	for _, name := range h.cfg.CategoryProperties {
+		prop, ok := page.Properties[name]
+		if !ok {
+			log.Printf("event %s: property %q skipped: not in the database", eventID, name)
+			continue
+		}
+		if prop.Type != "select" && prop.Type != "multi_select" {
+			log.Printf("event %s: property %q skipped: it is a %s, not a select or multi_select", eventID, name, prop.Type)
+			continue
+		}
+		options, _ := ds.Properties[name].Options()
+		if len(options) == 0 {
+			log.Printf("event %s: property %q skipped: it has no options; add them in Notion", eventID, name)
+			continue
+		}
+
+		field := classifier.Field{Name: name, Options: make([]classifier.Option, len(options))}
+		for i, o := range options {
+			field.Options[i] = classifier.Option{Name: o.Name, Description: o.Description}
+			// Writing an option that does not exist would create it in
+			// Notion, so the fallback only applies where it is one.
+			if o.Name == h.cfg.FallbackCategory {
+				field.Fallback = o.Name
+			}
+		}
+		targets = append(targets, target{field: field, multi: prop.Type == "multi_select", current: prop.Values()})
+	}
+	return targets
+}
+
+// fallbacksOf returns each field's fallback; ok is false when none has one.
+func fallbacksOf(fields []classifier.Field) (fallbacks []string, ok bool) {
+	fallbacks = make([]string, len(fields))
+	for i, f := range fields {
+		fallbacks[i] = f.Fallback
+		ok = ok || f.Fallback != ""
+	}
+	return fallbacks, ok
+}
+
+func (h *Handler) saveUsage(ctx context.Context, eventID, pageID string, categories []usage.Choice, u classifier.Usage) {
 	if h.usage == nil {
 		return
 	}
@@ -291,26 +371,11 @@ func (h *Handler) saveUsage(ctx context.Context, eventID, pageID, category strin
 		EventID: eventID, Time: time.Now().UTC(), PageID: pageID, Model: u.Model,
 		InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
 		CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
-		Category: category, DryRun: h.cfg.DryRun, Estimated: u.Estimated,
+		Categories: categories, DryRun: h.cfg.DryRun, Estimated: u.Estimated,
 	})
 	if err != nil {
 		log.Printf("event %s: %v", eventID, err)
 	}
-}
-
-func categoriesOf(ds *notion.DataSource, property string) ([]classifier.Category, error) {
-	options, ok := ds.Properties[property].Options()
-	if !ok {
-		return nil, permanent("data source has no select or multi_select property %q", property)
-	}
-	if len(options) == 0 {
-		return nil, permanent("property %q has no options; add the categories in Notion", property)
-	}
-	cats := make([]classifier.Category, len(options))
-	for i, o := range options {
-		cats[i] = classifier.Category{Name: o.Name, Description: o.Description}
-	}
-	return cats, nil
 }
 
 // touches reports whether any updated property ID is one of watched. Notion
@@ -370,11 +435,4 @@ func retryable(err error) bool {
 	}
 	// Timeouts and network failures: let Notion try again later.
 	return true
-}
-
-func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
 }
