@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Go webhook (Vercel Function) that mimics Notion's "auto-fill": when a database page's title or Description changes, it asks Claude Haiku (`claude-haiku-5-5`) to pick an option for each property listed in `NOTION_CATEGORY_PROPERTY` (comma-separated `select`/`multi_select` names) and writes them. README.md (setup, deploy, pause) and CONTEXTO.md (decisions, current state, next steps; in Portuguese) hold the details. Read CONTEXTO.md before resuming work.
+Go webhook (Vercel Function) that mimics Notion's "auto-fill": when a database page's title or Description changes, it asks Claude Haiku (`claude-haiku-5-5`) to pick an option for each property listed in `NOTION_CATEGORY_PROPERTY` (comma-separated `select`/`multi_select` names) and writes them. README.md (setup, deploy, pause) and CONTEXT.md (decisions, current state, next steps) hold the details. Read CONTEXT.md before resuming work.
 
 ## Commands
 

@@ -1,138 +1,142 @@
 # CategorizeTasks
 
-Webhook em Go (Vercel) que imita o "auto-fill" do Notion: quando o título ou a
-descrição de uma página de uma database muda, pede ao Claude Haiku 5.5 uma
-opção para cada campo configurado e preenche esses `select` / `multi_select`.
+A Go webhook (Vercel) that mimics Notion's "auto-fill": when the title or
+description of a database page changes, it asks Claude Haiku 5.5 for an option
+for each configured field and fills in those `select` / `multi_select`
+properties.
 
-## Como funciona
+## How it works
 
-1. O Notion manda `page.created` / `page.properties_updated` para `/api/webhook`.
-2. O handler valida a assinatura (`X-Notion-Signature`, HMAC-SHA256 com o
-   `verification_token`).
-3. Busca a página. Em `properties_updated`, só segue se o título ou a descrição
-   estiverem em `updated_properties`. Isso também evita loop, porque a nossa
-   própria escrita na categoria gera um evento que só lista a categoria.
-4. Lê as opções de cada campo direto do schema da database (data source). Para
-   mudar as opções, basta editá-las no Notion. A descrição de cada opção, se
-   existir, também vai para o modelo.
-5. Faz **uma** chamada ao `claude-haiku-5-5` para todos os campos, com
-   structured output (um `enum` por campo), então cada resposta é sempre uma
-   opção válida.
-6. Grava, em uma única escrita, só os campos cujo valor mudou. Um valor
-   preenchido à mão é sobrescrito na próxima edição do título ou da descrição.
+1. Notion sends `page.created` / `page.properties_updated` to `/api/webhook`.
+2. The handler validates the signature (`X-Notion-Signature`, HMAC-SHA256 with
+   the `verification_token`).
+3. It fetches the page. On `properties_updated`, it only continues if the title
+   or the description is in `updated_properties`. This also prevents loops,
+   because our own write to the category generates an event that lists only the
+   category.
+4. It reads the options of each field straight from the database (data source)
+   schema. To change the options, just edit them in Notion. Each option's
+   description, if there is one, is also sent to the model.
+5. It makes **one** call to `claude-haiku-5-5` for all fields, with structured
+   output (one `enum` per field), so every answer is always a valid option.
+6. It writes, in a single request, only the fields whose value changed. A value
+   filled in by hand is overwritten the next time the title or description is
+   edited.
 
-Um campo que não existe, não é `select`/`multi_select` ou não tem opções é
-logado e pulado; os outros são preenchidos normalmente.
+A field that does not exist, is not `select`/`multi_select` or has no options is
+logged and skipped; the others are filled in as usual.
 
-Falhas temporárias (429/5xx, timeout) retornam 503, e o Notion reenvia o
-evento. Erros de configuração são logados e respondidos com 200, para o Notion
-não ficar reenviando.
+Temporary failures (429/5xx, timeout) return 503, and Notion redelivers the
+event. Configuration errors are logged and answered with 200, so that Notion
+does not keep redelivering.
 
 ## Setup
 
-1. **Integração Notion:** crie uma em <https://www.notion.so/profile/integrations>,
-   copie o token e compartilhe a database com ela (`...` > Connections).
-2. **Database:** precisa de um título, opcionalmente de uma propriedade de
-   texto para a descrição, e de um ou mais `select` ou `multi_select` com as
-   opções. Em um `multi_select`, a página fica só com a opção escolhida (os
-   outros valores são substituídos). Os nomes são informados em
-   [`NOTION_DESCRIPTION_PROPERTY` e `NOTION_CATEGORY_PROPERTY`](#variáveis-de-ambiente).
+1. **Notion integration:** create one at
+   <https://www.notion.so/profile/integrations>, copy the token and share the
+   database with it (`...` > Connections).
+2. **Database:** it needs a title, optionally a text property for the
+   description, and one or more `select` or `multi_select` properties with their
+   options. In a `multi_select`, the page ends up with only the chosen option
+   (the other values are replaced). The names go in
+   [`NOTION_DESCRIPTION_PROPERTY` and `NOTION_CATEGORY_PROPERTY`](#environment-variables).
 3. **Deploy:**
    ```bash
    vercel link
    vercel env add NOTION_TOKEN
    vercel env add ANTHROPIC_API_KEY
-   vercel env add NOTION_CATEGORY_PROPERTY  # ex.: Task Type,Task Cost,Priority
+   vercel env add NOTION_CATEGORY_PROPERTY  # e.g. Task Type,Task Cost,Priority
    vercel env add NOTION_DESCRIPTION_PROPERTY
-   vercel env add NOTION_FALLBACK_CATEGORY  # opcional
-   vercel env add NOTION_DATABASE_ID        # opcional
+   vercel env add NOTION_FALLBACK_CATEGORY  # optional
+   vercel env add NOTION_DATABASE_ID        # optional
    vercel --prod
    ```
-4. **Webhook:** na aba *Webhooks* da integração, crie uma assinatura para
-   `https://<seu-app>.vercel.app/api/webhook` com os eventos `page.created` e
-   `page.properties_updated`.
-5. **Verificação:** o Notion manda um `verification_token`, que aparece nos
-   logs (`vercel logs` ou no dashboard) como `notion verification_token: ...`.
-   Cole o token no Notion para ativar a assinatura e salve como secret:
+4. **Webhook:** in the integration's *Webhooks* tab, create a subscription to
+   `https://<your-app>.vercel.app/api/webhook` with the events `page.created`
+   and `page.properties_updated`.
+5. **Verification:** Notion sends a `verification_token`, which shows up in the
+   logs (`vercel logs` or the dashboard) as `notion verification_token: ...`.
+   Paste the token into Notion to activate the subscription and save it as a
+   secret:
    ```bash
    vercel env add NOTION_WEBHOOK_SECRET
    vercel --prod
    ```
-   Até essa variável existir, todos os eventos são rejeitados com 401. Só o
-   pedido de verificação é aceito.
+   Until this variable exists, every event is rejected with 401. Only the
+   verification request is accepted.
 
-   Depois que ela existe, um `verification_token` sem assinatura também é
-   rejeitado e não aparece nos logs. Para verificar de novo (nova assinatura
-   ou *Resend token*), remova a variável e faça o redeploy antes:
+   Once it exists, an unsigned `verification_token` is also rejected and does
+   not appear in the logs. To verify again (new subscription or *Resend token*),
+   remove the variable and redeploy first:
    ```bash
    vercel env rm NOTION_WEBHOOK_SECRET production && vercel --prod
    ```
 
-## Variáveis de ambiente
+## Environment variables
 
-| Variável | Obrigatória | Padrão | Para que serve |
+| Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `NOTION_TOKEN` | sim | | Secret da integração do Notion. |
-| `ANTHROPIC_API_KEY` | sim | | Chave da API da Anthropic. |
-| `NOTION_CATEGORY_PROPERTY` | sim | | Campos `select` / `multi_select` a preencher, separados por vírgula (os nomes não podem conter vírgula). |
-| `NOTION_DESCRIPTION_PROPERTY` | não | | Propriedade de texto que descreve a página. Mudá-la dispara a classificação (junto com o título). Sem ela, só o título é usado. |
-| `NOTION_FALLBACK_CATEGORY` | não | | Opção gravada quando o modelo não encontra encaixe ou devolve resposta inválida. Só vale nos campos que têm essa opção. |
-| `NOTION_DATABASE_ID` | não | | Se definido, só processa páginas dessa database. |
-| `NOTION_WEBHOOK_SECRET` | sim, após a verificação | | `verification_token` do Notion. Sem ele, todos os eventos são rejeitados. |
-| `WEBHOOK_PAUSED` | não | | `true` descarta os eventos (ver [Pausar](#pausar)). |
-| `DRY_RUN` | não | | `true` liga o [modo dry-run](#dry-run-só-contar-tokens). |
-| `MONGODB_URI` | não | | Liga o registro de uso por evento. Sem ela, nada é salvo. |
-| `MONGODB_DB` | não | `categorize` | Database do MongoDB. |
-| `MONGODB_COLLECTION` | não | `usage` | Collection do MongoDB. |
+| `NOTION_TOKEN` | yes | | Notion integration secret. |
+| `ANTHROPIC_API_KEY` | yes | | Anthropic API key. |
+| `NOTION_CATEGORY_PROPERTY` | yes | | `select` / `multi_select` fields to fill in, comma-separated (names cannot contain commas). |
+| `NOTION_DESCRIPTION_PROPERTY` | no | | Text property that describes the page. Changing it triggers classification (as does the title). Without it, only the title is used. |
+| `NOTION_FALLBACK_CATEGORY` | no | | Option written when the model finds no fit or returns an invalid answer. Only applies to fields that have this option. |
+| `NOTION_DATABASE_ID` | no | | If set, only pages from this database are processed. |
+| `NOTION_WEBHOOK_SECRET` | yes, after verification | | Notion's `verification_token`. Without it, every event is rejected. |
+| `WEBHOOK_PAUSED` | no | | `true` drops events (see [Pause](#pause)). |
+| `DRY_RUN` | no | | `true` turns on [dry-run mode](#dry-run-only-count-tokens). |
+| `MONGODB_URI` | no | | Turns on per-event usage records. Without it, nothing is saved. |
+| `MONGODB_DB` | no | `categorize` | MongoDB database. |
+| `MONGODB_COLLECTION` | no | `usage` | MongoDB collection. |
 
-Os nomes das propriedades precisam bater exatamente com os do Notion
-(maiúsculas e acentos contam). Na Vercel, mudar uma variável só vale depois de
-um redeploy (`vercel --prod`).
+Property names must match the ones in Notion exactly (case and accents matter).
+On Vercel, changing a variable only takes effect after a redeploy
+(`vercel --prod`).
 
-## Dry-run: só contar tokens
+## Dry run: only count tokens
 
-Com `DRY_RUN=true`, o webhook **não chama o Haiku para classificar e não
-escreve no Notion**. Ele faz só a chamada gratuita `count_tokens` e salva a
-estimativa de uso no MongoDB. Serve para medir quanto custaria classificar as
-páginas antes de ligar de verdade.
+With `DRY_RUN=true`, the webhook **does not call Haiku to classify and does not
+write to Notion**. It only makes the free `count_tokens` call and saves the
+usage estimate to MongoDB. Use it to measure how much classifying your pages
+would cost before turning it on for real.
 
-- Tokens de entrada são exatos (vêm do `count_tokens`).
-- Tokens de saída são estimados, já que a classificação não roda.
-- Os registros só são salvos se `MONGODB_URI` estiver definida. Sem ela, o
-  dry-run não deixa nenhum rastro além dos logs.
-- Cada registro usa o ID do evento do Notion como `_id`, então reenvios
-  sobrescrevem em vez de duplicar, e fica marcado como dry-run.
+- Input tokens are exact (they come from `count_tokens`).
+- Output tokens are estimated, since the classification does not run.
+- Records are only saved if `MONGODB_URI` is set. Without it, a dry run leaves
+  no trace besides the logs.
+- Each record uses the Notion event ID as `_id`, so redeliveries overwrite
+  instead of duplicating, and it is marked as a dry run.
 
 ```bash
-vercel env add DRY_RUN production   # valor: true
+vercel env add DRY_RUN production   # value: true
 vercel --prod
-# para classificar de verdade:
+# to classify for real:
 vercel env rm DRY_RUN production && vercel --prod
 ```
 
-## Pausar
+## Pause
 
-Com `WEBHOOK_PAUSED=true`, o webhook responde 200 e descarta os eventos, sem
-chamar o Notion nem o modelo. Os eventos recebidos nesse período se perdem
-(não ficam numa fila). Na Vercel, a variável só vale depois de um redeploy:
+With `WEBHOOK_PAUSED=true`, the webhook answers 200 and drops events, without
+calling Notion or the model. Events received during this period are lost (they
+are not queued). On Vercel, the variable only takes effect after a redeploy:
 
 ```bash
-vercel env add WEBHOOK_PAUSED production   # valor: true
+vercel env add WEBHOOK_PAUSED production   # value: true
 vercel --prod
-# para retomar:
+# to resume:
 vercel env rm WEBHOOK_PAUSED production && vercel --prod
 ```
 
-## Desenvolvimento local
+## Local development
 
 ```bash
-cp .env.example .env   # preencha
+cp .env.example .env   # fill it in
 set -a; . ./.env; set +a
 go run ./cmd/local     # http://localhost:8080/api/webhook
-ngrok http 8080        # URL pública para o Notion
+ngrok http 8080        # public URL for Notion
 go test ./...
 ```
 
-## Licença
+## License
 
 [MIT](LICENSE)
