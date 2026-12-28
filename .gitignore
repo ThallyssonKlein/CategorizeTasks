@@ -2,4 +2,6 @@
 .env.local
 .vercel
 .env*
+!.env.example
 CONTEXTO.md
+LINKEDIN_POST.md
