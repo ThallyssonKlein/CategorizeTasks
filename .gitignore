@@ -3,5 +3,4 @@
 .vercel
 .env*
 !.env.example
-CONTEXT.md
 LINKEDIN_POST.md

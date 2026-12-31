@@ -4,6 +4,8 @@ package classifier
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -118,6 +120,15 @@ func build(title, description string, fields []Field) (prompt string, schema map
 		"additionalProperties": false,
 	}
 	return prompt, schema
+}
+
+// InputHash identifies everything Classify would send for a task: the model,
+// the instructions, the fields with their options, the title and the
+// description. Equal hashes mean the model would be asked the same question.
+func InputHash(title, description string, fields []Field) string {
+	prompt, _ := build(title, description, fields)
+	sum := sha256.Sum256([]byte(model + "\x00" + systemPrompt + "\x00" + prompt))
+	return hex.EncodeToString(sum[:])
 }
 
 func check(fields []Field) error {

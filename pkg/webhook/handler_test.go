@@ -16,6 +16,7 @@ import (
 
 	"github.com/thallyssonklein/categorize-tasks/pkg/classifier"
 	"github.com/thallyssonklein/categorize-tasks/pkg/notion"
+	"github.com/thallyssonklein/categorize-tasks/pkg/state"
 )
 
 const secret = "secret_test"
@@ -420,5 +421,96 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	if got.DescriptionProperty != "" || got.FallbackCategory != "" {
 		t.Errorf("built-in defaults: description=%q fallback=%q", got.DescriptionProperty, got.FallbackCategory)
+	}
+}
+
+// fakeState keeps the state saved last, as the store of one page would.
+type fakeState struct {
+	last    *state.Page
+	loadErr error
+}
+
+func (f *fakeState) Save(_ context.Context, p state.Page) error {
+	f.last = &p
+	return nil
+}
+
+func (f *fakeState) Load(context.Context, string) (state.Page, bool, error) {
+	if f.loadErr != nil || f.last == nil {
+		return state.Page{}, false, f.loadErr
+	}
+	return *f.last, true, nil
+}
+
+func TestSameInputIsNotClassifiedAgain(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(*notion.Page, *notion.DataSource, *fakeState)
+		calls  int
+	}{
+		{"nothing changed", func(*notion.Page, *notion.DataSource, *fakeState) {}, 1},
+		{"title changed", func(p *notion.Page, _ *notion.DataSource, _ *fakeState) {
+			p.Properties["Name"] = notion.PageProperty{ID: "title", Type: "title", Title: []notion.RichText{{PlainText: "Pay taxes"}}}
+		}, 2},
+		{"option added", func(_ *notion.Page, ds *notion.DataSource, _ *fakeState) {
+			o := ds.Properties["Category"].Select
+			o.Options = append(o.Options, notion.SelectOption{Name: "Home"})
+		}, 2},
+		// Also what a failed write looks like on redelivery.
+		{"page lost the category", func(p *notion.Page, _ *notion.DataSource, _ *fakeState) {
+			p.Properties["Category"] = newPage("").Properties["Category"]
+		}, 2},
+		{"lookup fails", func(_ *notion.Page, _ *notion.DataSource, u *fakeState) {
+			u.loadErr = errors.New("mongo down")
+		}, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &fakeNotion{page: newPage(""), ds: newDataSource()}
+			c := &fakeClassifier{answer: "Finance"}
+			u := &fakeState{}
+			h := NewHandler(cfg(), n, c).WithState(u)
+
+			send(h, updatedDesc, sign(updatedDesc))
+			n.page.Properties["Category"] = newPage("Finance").Properties["Category"]
+			tc.change(n.page, n.ds, u)
+			rec := send(h, updatedDesc, sign(updatedDesc))
+
+			if rec.Code != http.StatusOK || c.calls != tc.calls {
+				t.Errorf("status=%d calls=%d, want 200 and %d", rec.Code, c.calls, tc.calls)
+			}
+		})
+	}
+}
+
+func TestDryRunAlwaysEstimates(t *testing.T) {
+	conf := cfg()
+	conf.DryRun = true
+	c := &fakeClassifier{}
+	store := &fakeState{}
+	h := NewHandler(conf, &fakeNotion{page: newPage(""), ds: newDataSource()}, c).WithState(store)
+	send(h, updatedDesc, sign(updatedDesc))
+	send(h, updatedDesc, sign(updatedDesc))
+	if c.estimates != 2 || c.calls != 0 {
+		t.Errorf("estimates=%d calls=%d, want 2 and 0", c.estimates, c.calls)
+	}
+	if store.last != nil {
+		t.Errorf("dry-run saved %+v", *store.last)
+	}
+}
+
+func TestFallbackAfterBadAnswerIsClassifiedAgain(t *testing.T) {
+	conf := cfg()
+	conf.FallbackCategory = "Work"
+	n := &fakeNotion{page: newPage(""), ds: newDataSource()}
+	c := &fakeClassifier{err: classifier.ErrBadAnswer}
+	h := NewHandler(conf, n, c).WithState(&fakeState{})
+
+	send(h, updatedDesc, sign(updatedDesc))
+	n.page.Properties["Category"] = newPage("Work").Properties["Category"]
+	send(h, updatedDesc, sign(updatedDesc))
+
+	if c.calls != 2 {
+		t.Errorf("calls = %d, want 2", c.calls)
 	}
 }

@@ -20,10 +20,11 @@ import (
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/thallyssonklein/categorize-tasks/pkg/classifier"
 	"github.com/thallyssonklein/categorize-tasks/pkg/notion"
-	"github.com/thallyssonklein/categorize-tasks/pkg/usage"
+	"github.com/thallyssonklein/categorize-tasks/pkg/state"
 )
 
 // Notion is the subset of the Notion API the handler uses.
@@ -57,7 +58,7 @@ type Config struct {
 	// the properties that have that option. Empty disables the fallback.
 	FallbackCategory string
 	// DryRun never runs the model nor writes to Notion: it only counts the
-	// tokens a classification would use (free count_tokens call) and saves them.
+	// tokens a classification would use (free count_tokens call) and logs them.
 	DryRun bool
 	// Paused acknowledges every event without processing it.
 	Paused bool
@@ -92,13 +93,14 @@ type Handler struct {
 	cfg        Config
 	notion     Notion
 	classifier Classifier
-	usage      usage.Recorder
+	state      state.Store
 }
 
-// WithUsage makes the handler save token usage of every classification.
-// Failures to save are logged and never fail the event.
-func (h *Handler) WithUsage(r usage.Recorder) *Handler {
-	h.usage = r
+// WithState makes the handler remember the last classification of each page
+// and skip pages whose input did not change since then. Failures to save or
+// read are logged and never fail the event.
+func (h *Handler) WithState(s state.Store) *Handler {
+	h.state = s
 	return h
 }
 
@@ -247,9 +249,9 @@ func (h *Handler) process(ctx context.Context, ev Event) error {
 		return skip("title and description are empty")
 	}
 
-	ds, err := h.notion.GetDataSource(ctx, page.Parent.DataSourceID)
+	ds, last, err := h.load(ctx, ev.ID, page)
 	if err != nil {
-		return fmt.Errorf("get data source: %w", err)
+		return err
 	}
 	targets := h.targets(ev.ID, page, ds)
 	if len(targets) == 0 {
@@ -265,10 +267,16 @@ func (h *Handler) process(ctx context.Context, ev Event) error {
 		if err != nil {
 			return err
 		}
-		h.saveUsage(ctx, ev.ID, page.ID, nil, u)
 		log.Printf("event %s: dry-run: page %s %q: ~%d input + ~%d output tokens (not classified)",
 			ev.ID, page.ID, title, u.InputTokens, u.OutputTokens)
 		return nil
+	}
+
+	// Several events can find the page with the same content; asking again
+	// would pay for an answer it already holds.
+	hash := classifier.InputHash(title, description, fields)
+	if last != nil && last.InputHash == hash && holdsAll(targets, last.Categories) {
+		return skip("same input as the last classification")
 	}
 
 	answers, u, err := h.classifier.Classify(ctx, title, description, fields)
@@ -276,11 +284,13 @@ func (h *Handler) process(ctx context.Context, ev Event) error {
 		if fallbacks, ok := fallbacksOf(fields); ok {
 			log.Printf("event %s: page %s: %v; using %q", ev.ID, page.ID, err, h.cfg.FallbackCategory)
 			answers, err = fallbacks, nil
+			// Not an answer to this input: a later event should ask again.
+			hash = ""
 		}
 	}
 
 	// An empty answer leaves its property untouched.
-	var chosen []usage.Choice
+	var chosen []state.Choice
 	var writes []notion.Choice
 	var summary []string
 	for i, answer := range answers {
@@ -288,15 +298,15 @@ func (h *Handler) process(ctx context.Context, ev Event) error {
 			continue
 		}
 		t := targets[i]
-		chosen = append(chosen, usage.Choice{Property: t.field.Name, Option: answer})
-		if len(t.current) == 1 && t.current[0] == answer {
+		chosen = append(chosen, state.Choice{Property: t.field.Name, Option: answer})
+		if t.holds(answer) {
 			continue
 		}
 		writes = append(writes, notion.Choice{Property: t.field.Name, Option: answer, Multi: t.multi})
 		summary = append(summary, fmt.Sprintf("%q=%q", t.field.Name, answer))
 	}
 	if u.Model != "" {
-		h.saveUsage(ctx, ev.ID, page.ID, chosen, u)
+		h.saveState(ctx, ev.ID, state.Page{ID: page.ID, InputHash: hash, Categories: chosen})
 	}
 	if err != nil {
 		return err
@@ -317,6 +327,49 @@ type target struct {
 	field   classifier.Field
 	multi   bool
 	current []string
+}
+
+// load fetches, in parallel, the data source of the page and its last
+// classification. last is nil when there is none, when it cannot be read and
+// in dry-run, which always estimates.
+func (h *Handler) load(ctx context.Context, eventID string, page *notion.Page) (ds *notion.DataSource, last *state.Page, err error) {
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		if ds, err = h.notion.GetDataSource(ctx, page.Parent.DataSourceID); err != nil {
+			return fmt.Errorf("get data source: %w", err)
+		}
+		return nil
+	})
+	if h.state != nil && !h.cfg.DryRun {
+		g.Go(func() error {
+			p, found, err := h.state.Load(ctx, page.ID)
+			if err != nil {
+				log.Printf("event %s: %v", eventID, err)
+			} else if found {
+				last = &p
+			}
+			return nil
+		})
+	}
+	err = g.Wait()
+	return ds, last, err
+}
+
+// holds reports whether the property already has exactly this option.
+func (t target) holds(option string) bool {
+	return len(t.current) == 1 && t.current[0] == option
+}
+
+// holdsAll reports whether the page still has every saved choice. It is false
+// without choices, and after a failed write or a manual change.
+func holdsAll(targets []target, choices []state.Choice) bool {
+	for _, c := range choices {
+		i := slices.IndexFunc(targets, func(t target) bool { return t.field.Name == c.Property })
+		if i < 0 || !targets[i].holds(c.Option) {
+			return false
+		}
+	}
+	return len(choices) > 0
 }
 
 // targets returns the configured properties that can be filled on the page.
@@ -363,17 +416,12 @@ func fallbacksOf(fields []classifier.Field) (fallbacks []string, ok bool) {
 	return fallbacks, ok
 }
 
-func (h *Handler) saveUsage(ctx context.Context, eventID, pageID string, categories []usage.Choice, u classifier.Usage) {
-	if h.usage == nil {
+func (h *Handler) saveState(ctx context.Context, eventID string, p state.Page) {
+	if h.state == nil {
 		return
 	}
-	err := h.usage.Record(ctx, usage.Record{
-		EventID: eventID, Time: time.Now().UTC(), PageID: pageID, Model: u.Model,
-		InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
-		CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
-		Categories: categories, DryRun: h.cfg.DryRun, Estimated: u.Estimated,
-	})
-	if err != nil {
+	p.Time = time.Now().UTC()
+	if err := h.state.Save(ctx, p); err != nil {
 		log.Printf("event %s: %v", eventID, err)
 	}
 }

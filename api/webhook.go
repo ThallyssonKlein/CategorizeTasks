@@ -9,7 +9,7 @@ import (
 
 	"github.com/thallyssonklein/categorize-tasks/pkg/classifier"
 	"github.com/thallyssonklein/categorize-tasks/pkg/notion"
-	"github.com/thallyssonklein/categorize-tasks/pkg/usage"
+	"github.com/thallyssonklein/categorize-tasks/pkg/state"
 	"github.com/thallyssonklein/categorize-tasks/pkg/webhook"
 )
 
@@ -26,11 +26,11 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 			notion.NewClient(os.Getenv("NOTION_TOKEN")),
 			classifier.New(),
 		)
-		rec, err := usage.NewMongoFromEnv()
+		store, err := state.NewMongoFromEnv()
 		if err != nil {
-			log.Printf("usage tracking disabled: %v", err)
-		} else if rec != nil {
-			h.WithUsage(rec)
+			log.Printf("page state disabled: %v", err)
+		} else if store != nil {
+			h.WithState(store)
 		}
 		handler = h
 	})

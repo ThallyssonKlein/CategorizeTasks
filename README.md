@@ -17,9 +17,13 @@ properties.
 4. It reads the options of each field straight from the database (data source)
    schema. To change the options, just edit them in Notion. Each option's
    description, if there is one, is also sent to the model.
-5. It makes **one** call to `claude-haiku-5-5` for all fields, with structured
+5. If `MONGODB_URI` is set, it compares what it is about to send with the last
+   classification of that page. When the title, the description and the options
+   are the same and the page still has the chosen options, it stops here without
+   calling the model. If MongoDB cannot be read, it classifies as usual.
+6. It makes **one** call to `claude-haiku-5-5` for all fields, with structured
    output (one `enum` per field), so every answer is always a valid option.
-6. It writes, in a single request, only the fields whose value changed. A value
+7. It writes, in a single request, only the fields whose value changed. A value
    filled in by hand is overwritten the next time the title or description is
    edited.
 
@@ -85,9 +89,14 @@ does not keep redelivering.
 | `NOTION_WEBHOOK_SECRET` | yes, after verification | | Notion's `verification_token`. Without it, every event is rejected. |
 | `WEBHOOK_PAUSED` | no | | `true` drops events (see [Pause](#pause)). |
 | `DRY_RUN` | no | | `true` turns on [dry-run mode](#dry-run-only-count-tokens). |
-| `MONGODB_URI` | no | | Turns on per-event usage records. Without it, nothing is saved. |
+| `MONGODB_URI` | no | | Remembers the last classification of each page, to skip unchanged ones. Without it, every event is classified. |
 | `MONGODB_DB` | no | `categorize` | MongoDB database. |
-| `MONGODB_COLLECTION` | no | `usage` | MongoDB collection. |
+| `MONGODB_PAGES_COLLECTION` | no | `pages` | MongoDB collection. It gets a TTL index, so use one that holds nothing else. |
+
+MongoDB holds one document per page: a hash of the input, the chosen options
+and when they were saved. The webhook creates a TTL index on `ts`, so a page
+not classified for 90 days is deleted. Its next event is simply classified
+again. Token usage is not stored; see the logs or the Anthropic Console.
 
 Property names must match the ones in Notion exactly (case and accents matter).
 On Vercel, changing a variable only takes effect after a redeploy
@@ -96,16 +105,13 @@ On Vercel, changing a variable only takes effect after a redeploy
 ## Dry run: only count tokens
 
 With `DRY_RUN=true`, the webhook **does not call Haiku to classify and does not
-write to Notion**. It only makes the free `count_tokens` call and saves the
-usage estimate to MongoDB. Use it to measure how much classifying your pages
-would cost before turning it on for real.
+write to Notion**. It only makes the free `count_tokens` call and logs the
+usage estimate. Use it to check how much classifying your pages would cost
+before turning it on for real.
 
 - Input tokens are exact (they come from `count_tokens`).
 - Output tokens are estimated, since the classification does not run.
-- Records are only saved if `MONGODB_URI` is set. Without it, a dry run leaves
-  no trace besides the logs.
-- Each record uses the Notion event ID as `_id`, so redeliveries overwrite
-  instead of duplicating, and it is marked as a dry run.
+- Nothing is saved to MongoDB.
 
 ```bash
 vercel env add DRY_RUN production   # value: true
